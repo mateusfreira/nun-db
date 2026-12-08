@@ -1,26 +1,35 @@
 services:
-  minio:
-    image: minio/minio:latest
-    container_name: minio
+  # Local S3 for the S3 storage tests. MinIO's community edition was archived
+  # in April 2026 and its images are gone from Docker Hub; RustFS is
+  # S3-compatible (path-style) and still published.
+  s3:
+    image: rustfs/rustfs:1.0.7
+    container_name: nun-db-s3
     volumes:
-      - 'minio_data:/data'
+      - 's3_data:/data'
     environment:
-      MINIO_ROOT_USER: nun-db
-      MINIO_ROOT_PASSWORD: nun-db-something-more
-    command: server /data --console-address ":9001"
+      RUSTFS_ACCESS_KEY: nun-db
+      RUSTFS_SECRET_KEY: nun-db-something-more
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ENABLE: "true"
     ports:
       - '9000:9000'
       - '9001:9001'
 
-  minio-init:
-    image: minio/mc:latest
+  s3-init:
+    image: amazon/aws-cli:latest
     depends_on:
-      - minio
+      - s3
+    environment:
+      AWS_ACCESS_KEY_ID: nun-db
+      AWS_SECRET_ACCESS_KEY: nun-db-something-more
+      AWS_DEFAULT_REGION: us-east-1
+    # wait for the server, then create the bucket (ok if it already exists)
     entrypoint: >
       sh -c "
-      sleep 3 &&
-      mc alias set myminio http://minio:9000 nun-db nun-db-something-more &&
-      mc mb --ignore-existing myminio/nun-db
+      for i in $$(seq 1 30); do aws --endpoint-url http://s3:9000 s3api list-buckets >/dev/null 2>&1 && break; sleep 1; done;
+      aws --endpoint-url http://s3:9000 s3api create-bucket --bucket nun-db || aws --endpoint-url http://s3:9000 s3api head-bucket --bucket nun-db
       "
 
   toxiproxy:
@@ -106,7 +115,7 @@ services:
       - NUN_REPLICASET=toxiproxy:3017,toxiproxy:3018,toxiproxy:3019
       - NUN_PWD=mateus
       - NUN_ELECTION_TIMEOUT=6000
-      - NUN_S3_API_URL=http://minio:9000
+      - NUN_S3_API_URL=http://s3:9000
       - NUN_S3_KEY_ID=nun-db
       - NUN_S3_SECRET_KEY=nun-db-something-more
       - NUN_S3_BUCKET=nun-db
@@ -129,7 +138,7 @@ services:
       - "traefik.tcp.routers.nun-db-primary.rule=HostSNI(`nun-db-primary.localhost`)"
       - "traefik.tcp.services.nun-db-primary.loadbalancer.server.port=3017"
     depends_on:
-      - minio
+      - s3
       - toxiproxy
       - toxiproxy-config
   nun-db-secondary-1:
@@ -149,7 +158,7 @@ services:
       - NUN_PWD=mateus
       - NUN_REPLICASET=toxiproxy:3017,toxiproxy:3018,toxiproxy:3019
       - NUN_ELECTION_TIMEOUT=6000
-      - NUN_S3_API_URL=http://minio:9000
+      - NUN_S3_API_URL=http://s3:9000
       - NUN_S3_KEY_ID=nun-db
       - NUN_S3_SECRET_KEY=nun-db-something-more
       - NUN_S3_BUCKET=nun-db
@@ -188,7 +197,7 @@ services:
       - NUN_PWD=mateus
       - NUN_REPLICASET=toxiproxy:3017,toxiproxy:3018,toxiproxy:3019
       - NUN_ELECTION_TIMEOUT=6000
-      - NUN_S3_API_URL=http://minio:9000
+      - NUN_S3_API_URL=http://s3:9000
       - NUN_S3_KEY_ID=nun-db
       - NUN_S3_SECRET_KEY=nun-db-something-more
       - NUN_S3_BUCKET=nun-db
@@ -210,6 +219,6 @@ services:
       - "traefik.tcp.routers.nun-db-3.rule=HostSNI(`nun-db-3.localhost`)"
       - "traefik.tcp.services.nun-db-3.loadbalancer.server.port=3019"
 volumes:
-  minio_data:
+  s3_data:
     driver: local
 
