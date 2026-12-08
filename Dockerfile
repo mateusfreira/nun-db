@@ -1,4 +1,4 @@
-FROM rust:1.91.1-bookworm AS builder
+FROM rust:1-bookworm AS builder
 RUN apt-get update && apt-get -y install libssl-dev pkg-config
 RUN cargo new --bin nun-db
 WORKDIR /nun-db

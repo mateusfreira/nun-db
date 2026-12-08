@@ -21,9 +21,9 @@ jobs:
     - name: Build
       if: ${{ !env.ACT }}
       run: cargo build --verbose
-    - name: Start Minio
+    - name: Start S3 (RustFS)
       if: ${{ !env.ACT }}
-      run: docker compose up -d minio && sleep 5 && docker compose up minio-init
+      run: docker compose up -d s3 && docker compose up --exit-code-from s3-init s3-init
     - name: Run Unt tests
       env:
         TIME_TO_START: 1
