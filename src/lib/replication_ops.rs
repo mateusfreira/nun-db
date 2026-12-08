@@ -261,6 +261,17 @@ pub fn replicate_change(change: &Change, db: &Database, dbs: &Arc<Databases>) ->
     Response::Ok {}
 }
 
+/// A command that must be replicated for a database, but none is selected and
+/// none is named. Answer with an error: never panic, because the panic would
+/// kill the thread that serves the WebSocket connections (2026-12-08:
+/// `auth …; snapshot false db|$admin` took the staging WebSocket down).
+fn no_db_selected(command: &str) -> Response {
+    log::warn!("replicate_request::{command} with no database selected");
+    Response::Error {
+        msg: String::from("no-db-selected"),
+    }
+}
+
 pub fn replicate_request(
     dbs: &Arc<Databases>,
     input: Request,
@@ -311,15 +322,20 @@ pub fn replicate_request(
                     reclaim_space,
                     db_names,
                 } => {
-                    let db_name = db_name
-                        .clone()
-                        .expect("db_name should be set for snapshot replication");
-                    log::debug!("Will replicate a snapshot to the database {}", db_name);
+                    // `snapshot false a|b` names its databases: no db needs to be selected.
+                    // Only a bare `snapshot` uses the selected one.
                     let db_names = if db_names.is_empty() {
-                        vec![db_name.to_string()]
+                        match db_name {
+                            Some(name) => vec![name.to_string()],
+                            None => return no_db_selected("snapshot"),
+                        }
                     } else {
                         db_names
                     };
+                    log::debug!(
+                        "Will replicate a snapshot to the databases {}",
+                        db_names.join("|")
+                    );
                     replicate_web(
                         replication_sender,
                         format!(
@@ -355,9 +371,10 @@ pub fn replicate_request(
                     key,
                     version,
                 } => {
-                    let db_name = db_name
-                        .clone()
-                        .expect("db_name should be set for set replication");
+                    let db_name = match db_name {
+                        Some(name) => name.clone(),
+                        None => return no_db_selected("set"),
+                    };
                     log::debug!("Will replicate the set of the key {} to {} ", key, value);
                     replicate_web(
                         replication_sender,
@@ -406,9 +423,10 @@ pub fn replicate_request(
                 }
 
                 Request::Remove { key } => {
-                    let db_name = db_name
-                        .clone()
-                        .expect("db_name should be set for remove replication");
+                    let db_name = match db_name {
+                        Some(name) => name.clone(),
+                        None => return no_db_selected("remove"),
+                    };
                     log::debug!("Will replicate the remove of the key {} ", key);
                     replicate_web(
                         replication_sender,
@@ -453,9 +471,10 @@ pub fn replicate_request(
                     Response::Ok {}
                 }
                 Request::Increment { key, inc } => {
-                    let db_name = db_name
-                        .clone()
-                        .expect("db_name should be set for increment replication");
+                    let db_name = match db_name {
+                        Some(name) => name.clone(),
+                        None => return no_db_selected("increment"),
+                    };
                     replicate_web(
                         replication_sender,
                         get_replicate_increment_message(db_name.to_string(), key, inc.to_string()),
@@ -463,9 +482,10 @@ pub fn replicate_request(
                     Response::Ok {}
                 }
                 Request::CreateUser { token, user_name } => {
-                    let db_name = db_name
-                        .clone()
-                        .expect("db_name should be set for create user replication");
+                    let db_name = match db_name {
+                        Some(name) => name.clone(),
+                        None => return no_db_selected("create user"),
+                    };
                     let key = user_name_key_from_user_name(&user_name);
                     let value = token.to_string();
                     log::debug!(
@@ -480,9 +500,10 @@ pub fn replicate_request(
                     Response::Ok {}
                 }
                 Request::SetPermissions { user, permissions } => {
-                    let db_name = db_name
-                        .clone()
-                        .expect("db_name should be set for set permissions replication");
+                    let db_name = match db_name {
+                        Some(name) => name.clone(),
+                        None => return no_db_selected("set permissions"),
+                    };
                     let key = permissions_key_from_user_name(&user);
                     let value = Permission::permissions_to_str_value(&permissions);
                     log::debug!(
@@ -1654,6 +1675,59 @@ mod tests {
             _ => false,
         };
         assert!(result, "should have returned an error!")
+    }
+
+    // 2026-12-08: `auth …; snapshot false db|$admin` (no db selected) panicked the
+    // WebSocket thread at the `expect` here and took the server's WebSocket down.
+    #[test]
+    fn should_replicate_a_snapshot_of_named_dbs_with_no_db_selected() {
+        let (dbs, sender, mut receiver) = prep_env(true);
+        let req = Request::Snapshot {
+            reclaim_space: false,
+            db_names: vec![SAMPLE_NAME.to_string(), "$admin".to_string()],
+        };
+        let result = replicate_request(&dbs, req, &None, Response::Ok {}, &sender);
+        assert!(matches!(result, Response::Ok {}), "should have returned ok");
+        let replicate_command = receiver.try_next().unwrap().unwrap();
+        assert!(replicate_command.ends_with("replicate-snapshot sample|$admin false"));
+    }
+
+    #[test]
+    fn should_answer_no_db_selected_instead_of_panicking() {
+        let (dbs, sender, _) = prep_env(true);
+        let requests = vec![
+            Request::Snapshot {
+                reclaim_space: false,
+                db_names: vec![],
+            },
+            Request::Set {
+                key: "k".to_string(),
+                value: "v".to_string(),
+                version: -1,
+            },
+            Request::Remove {
+                key: "k".to_string(),
+            },
+            Request::Increment {
+                key: "k".to_string(),
+                inc: 1,
+            },
+            Request::CreateUser {
+                user_name: "u".to_string(),
+                token: "t".to_string(),
+            },
+            Request::SetPermissions {
+                user: "u".to_string(),
+                permissions: vec![],
+            },
+        ];
+        for req in requests {
+            let label = format!("{:?}", req);
+            match replicate_request(&dbs, req, &None, Response::Ok {}, &sender) {
+                Response::Error { msg } => assert_eq!(msg, "no-db-selected", "{label}"),
+                _ => panic!("{label} should have answered no-db-selected"),
+            }
+        }
     }
 
     #[test]
